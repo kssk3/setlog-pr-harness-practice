@@ -18,12 +18,13 @@ class ResponseError extends Error {
   }
 }
 
-async function exchange<T>(url: string, input?: FormData | object): Promise<T> {
-  const response = await fetch(url, input instanceof FormData ? { method: 'POST', body: input } : input ? {
+async function exchange<T>(url: string, input?: FormData | object, signal?: AbortSignal): Promise<T> {
+  const options: RequestInit = input instanceof FormData ? { method: 'POST', body: input } : input ? {
     method: 'POST',
     body: JSON.stringify(input),
     headers: { 'Content-Type': 'application/json' },
-  } : undefined)
+  } : {}
+  const response = await fetch(url, { ...options, signal })
   const payload = await response.json() as T & Failure
   if (!response.ok) throw new ResponseError(payload.message ?? '요청을 다시 시도해 주세요.', response.status)
   return payload
@@ -219,14 +220,26 @@ function Feed({ groupId }: { groupId: string }) {
   const [recoveryId, setRecoveryId] = useState<string>()
   const [checking, setChecking] = useState(false)
   const [recoveredPost, setRecoveredPost] = useState<Post>()
+  const recoveryRead = useRef<AbortController | null>(null)
 
   useEffect(() => {
     setRecoveryId(readAttempt(groupId))
+    return () => {
+      recoveryRead.current?.abort()
+      recoveryRead.current = null
+    }
   }, [groupId])
 
-  function closeRecovery() {
+  function clearRecovery() {
     rememberAttempt(groupId, undefined)
     setRecoveryId(undefined)
+  }
+
+  function closeRecovery() {
+    recoveryRead.current?.abort()
+    recoveryRead.current = null
+    setChecking(false)
+    clearRecovery()
   }
 
   function showPublished(post: Post) {
@@ -235,20 +248,25 @@ function Feed({ groupId }: { groupId: string }) {
   }
 
   async function checkPublication() {
-    if (!recoveryId || checking) return
+    if (!recoveryId || recoveryRead.current) return
+    const request = new AbortController()
+    recoveryRead.current = request
     setChecking(true)
     try {
       const url = `/api/groups/${encodeURIComponent(groupId)}/publication-attempts/${encodeURIComponent(recoveryId)}`
-      const { post } = await exchange<{ post?: Post }>(url)
-      if (isPost(post)) {
-        closeRecovery()
+      const { post } = await exchange<{ post?: Post }>(url, undefined, request.signal)
+      if (recoveryRead.current === request && isPost(post)) {
+        clearRecovery()
         showPublished(post)
         setRecoveredPost(post)
       }
     } catch {
       // A missing match or failed read leaves this attempt unconfirmed.
     } finally {
-      setChecking(false)
+      if (recoveryRead.current === request) {
+        recoveryRead.current = null
+        setChecking(false)
+      }
     }
   }
 
@@ -287,7 +305,7 @@ function Feed({ groupId }: { groupId: string }) {
       <p role="status">{checking ? '게시 결과를 확인하는 중이에요.' : '게시 결과를 확인하지 못했어요.'}</p>
       <p>이전 사진의 저장 여부를 확인할 수 있어요.</p>
       <div className="composer-actions">
-        <button className="secondary" onClick={closeRecovery} disabled={checking}>확인 닫기</button>
+        <button className="secondary" onClick={closeRecovery}>확인 닫기</button>
         <button className="primary" onClick={checkPublication} disabled={checking}>게시 결과 확인</button>
       </div>
     </section>}
@@ -445,7 +463,7 @@ export default function Setlog({ path }: { path: string[] }) {
   let content: ReactNode
   if (path.length === 0) content = <Home />
   else if (path.length === 2 && route === 'invite') content = <Invitation token={id} />
-  else if (path.length === 2 && route === 'groups') content = <Feed groupId={id} />
+  else if (path.length === 2 && route === 'groups') content = <Feed key={id} groupId={id} />
   else content = <Cover><h1>페이지를 찾을 수 없어요.</h1><a className="secondary action-link" href="/">내 모임으로</a></Cover>
   return <Frame>{content}</Frame>
 }

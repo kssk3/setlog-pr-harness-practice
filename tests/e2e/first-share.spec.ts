@@ -266,6 +266,69 @@ test('failed and missing recovery checks keep the attempted publication unconfir
   }
 })
 
+// A read that has started may still be closed. Closing cancels the confirmation
+// and frees the composer, even if the held lookup was going to confirm a saved post.
+test('closing an unfinished recovery read frees the composer and cancels confirmation', async ({ browser }) => {
+  const ownerContext = await session(browser)
+  const guestContext = await session(browser)
+  let releaseLookup!: () => void
+  const heldLookup = new Promise<void>(resolve => { releaseLookup = resolve })
+  try {
+    const owner = await ownerContext.newPage()
+    const guest = await guestContext.newPage()
+    const name = '느린 게시 확인 모임'
+    const group = await createGroup(owner, name)
+    await joinGroup(guest, group.inviteUrl, name)
+    const bytes = await sharp({
+      create: { width: 12, height: 12, channels: 3, background: '#83c5be' },
+    }).jpeg().toBuffer()
+    await guest.route('**/api/groups/*/posts', async route => {
+      expect((await route.fetch()).status()).toBe(201)
+      await route.abort()
+    })
+    await draft(guest, '확인 조회가 늦게 끝난 사진', bytes)
+    await guest.getByRole('button', { name: '사진 게시하기' }).click()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    await guest.reload()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+
+    let recordUpstreamStatus!: (status: number) => void
+    const upstreamStatus = new Promise<number>(resolve => { recordUpstreamStatus = resolve })
+    let lookupFinished!: () => void
+    const finishedLookup = new Promise<void>(resolve => { lookupFinished = resolve })
+    await guest.route('**/publication-attempts/*', async route => {
+      try {
+        const response = await route.fetch()
+        recordUpstreamStatus(response.status())
+        await heldLookup
+        await route.fulfill({ response })
+      } finally {
+        lookupFinished()
+      }
+    })
+
+    await guest.getByRole('button', { name: '게시 결과 확인' }).click()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하는 중이에요.')
+    expect(await upstreamStatus).toBe(200)
+    const close = guest.getByRole('button', { name: '확인 닫기' })
+    await expect(close).toBeEnabled()
+    const cancelled = guest.waitForEvent('requestfailed', request => request.url().includes('/publication-attempts/'))
+    await close.click()
+    expect((await cancelled).method()).toBe('GET')
+    await expect(guest.getByRole('button', { name: '사진 남기기' })).toBeEnabled()
+    await guest.getByRole('button', { name: '사진 남기기' }).click()
+
+    releaseLookup()
+    await finishedLookup
+    await expect(guest.getByLabel('짧은 글')).toBeVisible()
+    await expect(guest.getByText('사진을 게시했어요.')).toHaveCount(0)
+    await expect(guest.getByRole('button', { name: '게시한 사진 열기' })).toHaveCount(0)
+  } finally {
+    releaseLookup()
+    await Promise.all([ownerContext.close(), guestContext.close()])
+  }
+})
+
 test('real file write error exposes no broken post and same draft succeeds after recovery', async ({ browser }) => {
   const ownerContext = await session(browser)
   const guestContext = await session(browser)
