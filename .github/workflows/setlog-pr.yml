@@ -1,0 +1,37 @@
+name: Setlog PR
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  setlog-pr-check:
+    name: setlog-pr-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci
+      - name: Run Setlog PR check
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          bash scripts/check-pr.sh
+      - name: Upload local test evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: setlog-pr-check
+          path: test-results/setlog-pr.*/
+          if-no-files-found: warn
