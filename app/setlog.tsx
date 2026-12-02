@@ -200,14 +200,14 @@ function trackRecovery(groupId: string, requestId: string, pending: boolean) {
   }
 }
 
-function PublicationRecovery({ groupId, requestId, onRecovered, onOpen }: {
+type Recovery = { requestId: string; saved?: Post }
+
+function PublicationRecovery({ groupId, requestId, saved, onRecovered, onOpen }: Recovery & {
   groupId: string
-  requestId: string
   onRecovered: (post: Post) => void
   onOpen: (post: Post) => void
 }) {
   const [checking, setChecking] = useState(false)
-  const [saved, setSaved] = useState<Post>()
 
   async function checkPublication() {
     setChecking(true)
@@ -217,7 +217,6 @@ function PublicationRecovery({ groupId, requestId, onRecovered, onOpen }: {
       )
       if (isPost(post)) {
         trackRecovery(groupId, requestId, false)
-        setSaved(post)
         onRecovered(post)
       }
     } catch {
@@ -254,18 +253,33 @@ function PhotoViewer({ post, groupId, close }: { post: Post; groupId: string; cl
 function Feed({ groupId }: { groupId: string }) {
   const resource = useResource<FeedData>('/api/groups/' + encodeURIComponent(groupId))
   const [newPosts, setNewPosts] = useState<Post[]>([])
-  const [recoveryIds, setRecoveryIds] = useState<string[]>([])
+  const [recoveries, setRecoveries] = useState<Recovery[]>([])
   const [writing, setWriting] = useState(false)
   const [viewing, setViewing] = useState<Post>()
   const [notification, setNotification] = useState('')
   const [manualLink, setManualLink] = useState('')
 
   useEffect(() => {
-    setRecoveryIds(readRecoveryIds(groupId))
+    setRecoveries(readRecoveryIds(groupId).map(requestId => ({ requestId })))
   }, [groupId])
 
   function addPost(post: Post) {
     setNewPosts(last => [post, ...last.filter(item => item.id !== post.id)])
+  }
+
+  function completeRecovery(requestId: string, post: Post) {
+    setRecoveries(last => last.map(recovery => recovery.requestId === requestId ? { requestId, saved: post } : recovery))
+    addPost(post)
+  }
+
+  function clearRecoveryConfirmations() {
+    setRecoveries(last => last.filter(recovery => !recovery.saved))
+  }
+
+  function startWriting() {
+    clearRecoveryConfirmations()
+    setNotification('')
+    setWriting(true)
   }
 
   async function copyInvite(group: Group) {
@@ -298,16 +312,18 @@ function Feed({ groupId }: { groupId: string }) {
     </div>
     {manualLink && <input aria-label="초대 링크" readOnly value={manualLink} onFocus={event => event.target.select()} />}
     {notification && <p className="notice" role="status">{notification}</p>}
-    {recoveryIds.map(requestId => <PublicationRecovery key={requestId} groupId={group.id} requestId={requestId}
-      onRecovered={addPost} onOpen={setViewing} />)}
+    {recoveries.map(recovery => writing && recovery.saved ? null :
+      <PublicationRecovery key={recovery.requestId} groupId={group.id} {...recovery}
+        onRecovered={post => completeRecovery(recovery.requestId, post)} onOpen={setViewing} />)}
     {writing ? <Composer groupId={group.id} onClose={() => setWriting(false)} onPublished={post => {
       addPost(post)
+      clearRecoveryConfirmations()
       setWriting(false)
       setNotification('사진을 게시했어요.')
     }} /> : <>
       <div className="feed-actions">
         <h2>같이 남긴 사진</h2>
-        <button className="primary" onClick={() => { setNotification(''); setWriting(true) }}>사진 남기기</button>
+        <button className="primary" onClick={startWriting}>사진 남기기</button>
       </div>
       {records.length === 0 ? <div className="empty-feed">
         <span className="empty-frame" aria-hidden="true" />
