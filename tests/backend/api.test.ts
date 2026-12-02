@@ -163,3 +163,38 @@ test('same-origin browser writes use the public HTTP host when a route adapter r
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+// Contract: a read-only check identifies the committed post only for its
+// original member, group, and request ID. A missing match never implies success.
+test('publication recovery returns the original ID only for the matching member and group', async () => {
+  const f = await arrange()
+  try {
+    assert.equal((await f.guest(f.invite, {})).status, 200)
+    const requestId = randomUUID()
+    const checkPath = f.feed + '/publication-attempts/' + requestId
+    assert.equal((await f.guest(checkPath)).status, 404)
+    const bytes = await sharp({
+      create: { width: 12, height: 12, channels: 3, background: '#006d77' },
+    }).jpeg().toBuffer()
+    const published = await f.guest(f.feed + '/posts', upload(requestId, bytes))
+    assert.equal(published.status, 201)
+    const { post } = await published.json()
+
+    const check = await f.guest(checkPath)
+    assert.equal(check.status, 200)
+    assert.equal((await check.json()).post.id, post.id)
+    assert.equal((await f.owner(checkPath)).status, 404)
+    assert.equal((await f.browser()(checkPath)).status, 403)
+
+    const another = await f.guest('/groups', { name: '다른 모임' })
+    assert.equal(another.status, 201)
+    const { group } = await another.json()
+    assert.equal((await f.guest('/groups/' + group.id + '/publication-attempts/' + requestId)).status, 404)
+    for (const member of [f.owner, f.guest]) {
+      const { posts } = await (await member(f.feed)).json()
+      assert.deepEqual(posts.map((record: { id: string }) => record.id), [post.id])
+    }
+  } finally {
+    f.clean()
+  }
+})

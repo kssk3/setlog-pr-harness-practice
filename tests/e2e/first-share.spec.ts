@@ -1,6 +1,7 @@
 import { devices, expect, request, test, type Browser, type Page } from '@playwright/test'
 import { readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { responseProxy } from './response-proxy'
 
 const baseURL = 'http://127.0.0.1:42182'
@@ -33,15 +34,15 @@ async function joinGroup(page: Page, url: string, name: string) {
   await expect(page.getByRole('button', { name: '사진 남기기' })).toBeVisible()
 }
 
-async function draft(page: Page, caption: string) {
+async function draft(page: Page, caption: string, bytes?: Buffer) {
   await page.getByRole('button', { name: '사진 남기기' }).click()
-  await page.getByLabel('사진 선택').setInputFiles(cover)
+  await page.getByLabel('사진 선택').setInputFiles(bytes ? { name: 'synthetic.jpg', mimeType: 'image/jpeg', buffer: bytes } : cover)
   await expect(page.getByRole('img', { name: '선택한 사진 미리 보기' })).toBeVisible()
   await page.getByLabel('짧은 글').fill(caption)
 }
 
-async function openOriginal(page: Page, caption: string) {
-  await page.getByRole('button', { name: `사진 열기: ${caption}` }).click()
+async function openOriginal(page: Page, caption: string, expected = photo, buttonName = `사진 열기: ${caption}`) {
+  await page.getByRole('button', { name: buttonName, exact: true }).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByText(caption, { exact: true })).toBeVisible()
   const image = dialog.getByRole('img', { name: caption })
@@ -49,7 +50,7 @@ async function openOriginal(page: Page, caption: string) {
   const originalPath = await image.getAttribute('src')
   const original = await page.request.get(originalPath!)
   expect(original.ok()).toBe(true)
-  expect(Buffer.compare(await original.body(), photo)).toBe(0)
+  expect(Buffer.compare(await original.body(), expected)).toBe(0)
   await dialog.getByRole('button', { name: '사진 닫기' }).click()
   await expect(dialog).toBeHidden()
   return originalPath!
@@ -148,6 +149,183 @@ test('post-commit response loss and temporary recheck failure preserve one saved
     }, null, 2) + '\n')
   } finally {
     await Promise.all([ownerContext.close(), guestContext.close(), proxy.close()])
+  }
+})
+
+test('reload confirms the original publication with one read and no additional upload', async ({ browser }) => {
+  const ownerContext = await session(browser)
+  const guestContext = await session(browser)
+  try {
+    const owner = await ownerContext.newPage()
+    const guest = await guestContext.newPage()
+    const name = '새로고침 복구 모임'
+    const caption = '새로고침해 다시 확인한 사진'
+    const bytes = await sharp({
+      create: { width: 12, height: 12, channels: 3, background: '#006d77' },
+    }).jpeg().toBuffer()
+    const group = await createGroup(owner, name)
+    await joinGroup(guest, group.inviteUrl, name)
+    let uploads = 0
+    let committed: { id: string; status: number } | undefined
+    await guest.route('**/api/groups/*/posts', async route => {
+      if (route.request().method() !== 'POST') return route.continue()
+      uploads += 1
+      const upstream = await route.fetch()
+      const { post } = await upstream.json()
+      committed = { id: post.id, status: upstream.status() }
+      await route.abort()
+    })
+    await draft(guest, caption, bytes)
+    const dropped = guest.waitForEvent('requestfailed', request => request.url().endsWith('/posts'))
+    await guest.getByRole('button', { name: '사진 게시하기' }).click()
+    expect((await dropped).method()).toBe('POST')
+    expect(committed?.status).toBe(201)
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    await expect(guest.getByText('사진을 게시했어요.')).toHaveCount(0)
+
+    async function readIds(page: Page) {
+      const { posts } = await (await page.request.get(group.feed)).json()
+      return posts.map((post: { id: string }) => post.id)
+    }
+    expect(await readIds(owner)).toEqual([committed?.id])
+    await guest.reload()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    await expect(guest.getByText('사진을 게시했어요.')).toHaveCount(0)
+    const response = guest.waitForResponse(response => response.url().includes('/publication-attempts/'))
+    await guest.getByRole('button', { name: '게시 결과 확인' }).click()
+    const confirmed = await response
+    expect(confirmed.request().method()).toBe('GET')
+    expect(confirmed.status()).toBe(200)
+    expect((await confirmed.json()).post.id).toBe(committed?.id)
+    await expect(guest.getByRole('status')).toHaveText('사진을 게시했어요.')
+    const original = await openOriginal(guest, caption, bytes, '게시한 사진 열기')
+    expect(original).toBe(group.feed + '/posts/' + committed?.id + '/original')
+    await owner.reload()
+    await expect(owner.getByRole('button', { name: /^사진 열기:/ })).toHaveCount(1)
+    await expect(guest.getByRole('button', { name: /^사진 열기:/ })).toHaveCount(1)
+    const [ownerIds, guestIds] = await Promise.all([readIds(owner), readIds(guest)])
+    expect(ownerIds).toEqual([committed?.id])
+    expect(guestIds).toEqual([committed?.id])
+    expect(uploads).toBe(1)
+    writeFileSync(test.info().outputPath('reload-recovery-evidence.json'), JSON.stringify({
+      committed, browserResponseDropped: true, successVisibleAfterRead: true, confirmationMethod: 'GET',
+      ownerIds, guestIds, original, originalBytesMatched: true, uploads,
+    }, null, 2) + '\n')
+  } finally {
+    await Promise.all([ownerContext.close(), guestContext.close()])
+  }
+})
+
+test('failed and missing recovery checks keep the attempted publication unconfirmed', async ({ browser }) => {
+  const ownerContext = await session(browser)
+  const guestContext = await session(browser)
+  try {
+    const owner = await ownerContext.newPage()
+    const guest = await guestContext.newPage()
+    const name = '미확인 게시 모임'
+    const group = await createGroup(owner, name)
+    await joinGroup(guest, group.inviteUrl, name)
+    const bytes = await sharp({
+      create: { width: 12, height: 12, channels: 3, background: '#e29578' },
+    }).jpeg().toBuffer()
+
+    // An unrelated saved post in the same feed must not be treated as this attempt.
+    await draft(owner, '이미 게시된 다른 사진', bytes)
+    await owner.getByRole('button', { name: '사진 게시하기' }).click()
+    await expect(owner.getByRole('status')).toHaveText('사진을 게시했어요.')
+    let uploads = 0
+    await guest.route('**/api/groups/*/posts', async route => {
+      uploads += 1
+      await route.abort()
+    })
+    await draft(guest, '저장되지 않은 시도', bytes)
+    await guest.getByRole('button', { name: '사진 게시하기' }).click()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    await guest.reload()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    await guest.route('**/publication-attempts/*', route => route.fulfill({
+      status: 503,
+      json: { message: '일시적인 조회 실패' },
+    }), { times: 1 })
+
+    for (const status of [503, 404]) {
+      const response = guest.waitForResponse(response => response.url().includes('/publication-attempts/'))
+      await guest.getByRole('button', { name: '게시 결과 확인' }).click()
+      expect((await response).status()).toBe(status)
+      await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+      await expect(guest.getByRole('button', { name: '게시 결과 확인' })).toBeEnabled()
+      await expect(guest.getByText('사진을 게시했어요.')).toHaveCount(0)
+    }
+    expect(uploads).toBe(1)
+    await guest.getByRole('button', { name: '확인 닫기' }).click()
+    await expect(guest.getByRole('button', { name: '사진 남기기' })).toBeEnabled()
+    const { posts } = await (await owner.request.get(group.feed)).json()
+    expect(posts.map((post: { caption: string }) => post.caption)).toEqual(['이미 게시된 다른 사진'])
+  } finally {
+    await Promise.all([ownerContext.close(), guestContext.close()])
+  }
+})
+
+// A read that has started may still be closed. Closing cancels the confirmation
+// and frees the composer, even if the held lookup was going to confirm a saved post.
+test('closing an unfinished recovery read frees the composer and cancels confirmation', async ({ browser }) => {
+  const ownerContext = await session(browser)
+  const guestContext = await session(browser)
+  let releaseLookup!: () => void
+  const heldLookup = new Promise<void>(resolve => { releaseLookup = resolve })
+  try {
+    const owner = await ownerContext.newPage()
+    const guest = await guestContext.newPage()
+    const name = '느린 게시 확인 모임'
+    const group = await createGroup(owner, name)
+    await joinGroup(guest, group.inviteUrl, name)
+    const bytes = await sharp({
+      create: { width: 12, height: 12, channels: 3, background: '#83c5be' },
+    }).jpeg().toBuffer()
+    await guest.route('**/api/groups/*/posts', async route => {
+      expect((await route.fetch()).status()).toBe(201)
+      await route.abort()
+    })
+    await draft(guest, '확인 조회가 늦게 끝난 사진', bytes)
+    await guest.getByRole('button', { name: '사진 게시하기' }).click()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    await guest.reload()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+
+    let recordUpstreamStatus!: (status: number) => void
+    const upstreamStatus = new Promise<number>(resolve => { recordUpstreamStatus = resolve })
+    let lookupFinished!: () => void
+    const finishedLookup = new Promise<void>(resolve => { lookupFinished = resolve })
+    await guest.route('**/publication-attempts/*', async route => {
+      try {
+        const response = await route.fetch()
+        recordUpstreamStatus(response.status())
+        await heldLookup
+        await route.fulfill({ response })
+      } finally {
+        lookupFinished()
+      }
+    })
+
+    await guest.getByRole('button', { name: '게시 결과 확인' }).click()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하는 중이에요.')
+    expect(await upstreamStatus).toBe(200)
+    const close = guest.getByRole('button', { name: '확인 닫기' })
+    await expect(close).toBeEnabled()
+    const cancelled = guest.waitForEvent('requestfailed', request => request.url().includes('/publication-attempts/'))
+    await close.click()
+    expect((await cancelled).method()).toBe('GET')
+    await expect(guest.getByRole('button', { name: '사진 남기기' })).toBeEnabled()
+    await guest.getByRole('button', { name: '사진 남기기' }).click()
+
+    releaseLookup()
+    await finishedLookup
+    await expect(guest.getByLabel('짧은 글')).toBeVisible()
+    await expect(guest.getByText('사진을 게시했어요.')).toHaveCount(0)
+    await expect(guest.getByRole('button', { name: '게시한 사진 열기' })).toHaveCount(0)
+  } finally {
+    releaseLookup()
+    await Promise.all([ownerContext.close(), guestContext.close()])
   }
 })
 

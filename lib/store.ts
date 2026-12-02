@@ -88,6 +88,13 @@ export class SetlogStore {
     `).all(groupId) as unknown as Post[]
   }
 
+  publicationByRequest(sessionId: string, groupId: string, requestId: string) {
+    return this.db.prepare(`
+      SELECT id, caption, created_at AS createdAt FROM posts
+      WHERE group_id = ? AND session_id = ? AND request_id = ?
+    `).get(groupId, sessionId, requestId) as Post | undefined
+  }
+
   original(groupId: string, postId: string): StoredPhoto | undefined {
     const record = this.db.prepare('SELECT mime FROM posts WHERE group_id = ? AND id = ?')
       .get(groupId, postId) as { mime: string } | undefined
