@@ -1,6 +1,7 @@
 import { devices, expect, request, test, type Browser, type Page } from '@playwright/test'
 import { readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { responseProxy } from './response-proxy'
 
 const baseURL = 'http://127.0.0.1:42182'
@@ -146,6 +147,50 @@ test('post-commit response loss and temporary recheck failure preserve one saved
       ownerPostIds: feeds[0],
       guestPostIds: feeds[1],
     }, null, 2) + '\n')
+  } finally {
+    await Promise.all([ownerContext.close(), guestContext.close(), proxy.close()])
+  }
+})
+
+test('starting a new post clears success feedback from a recovered post', async ({ browser }) => {
+  const ownerContext = await session(browser)
+  const guestContext = await session(browser)
+  const proxy = await responseProxy(new URL(baseURL))
+  try {
+    const owner = await ownerContext.newPage()
+    const guest = await guestContext.newPage()
+    const group = await createGroup(owner, '새 게시 결과를 구분하는 모임')
+    await joinGroup(guest, proxy.origin + new URL(group.inviteUrl).pathname, '새 게시 결과를 구분하는 모임')
+    const syntheticPhoto = {
+      name: 'synthetic.jpg',
+      mimeType: 'image/jpeg',
+      buffer: await sharp({ create: { width: 2, height: 2, channels: 3, background: '#6945a3' } }).jpeg().toBuffer(),
+    }
+
+    await guest.getByRole('button', { name: '사진 남기기' }).click()
+    await guest.getByLabel('사진 선택').setInputFiles(syntheticPhoto)
+    await guest.getByLabel('짧은 글').fill('복구할 첫 번째 사진')
+    await guest.getByRole('button', { name: '사진 게시하기' }).click()
+    await expect(guest.getByRole('status')).toHaveText('게시 결과를 확인하지 못했어요.')
+    expect(proxy.committed).toHaveLength(1)
+    expect(proxy.committed[0].status).toBe(201)
+
+    await guest.reload()
+    const success = guest.getByText('사진을 게시했어요.', { exact: true })
+    await guest.getByRole('button', { name: '게시 결과 확인' }).click()
+    await expect(success).toBeVisible()
+    await guest.getByRole('button', { name: '사진 남기기' }).click()
+    await expect(success).toBeHidden({ timeout: 2_000 })
+
+    await guest.getByLabel('사진 선택').setInputFiles(syntheticPhoto)
+    await guest.getByLabel('짧은 글').fill('저장에 실패할 두 번째 사진')
+    await guest.getByRole('button', { name: '사진 게시하기' }).click()
+    await expect(guest.getByRole('status')).toHaveText('사진을 저장하지 못했어요.')
+    await expect(success).toBeHidden()
+    expect(proxy.errors).toEqual([])
+    expect(proxy.sent).toHaveLength(2)
+    const feed = await (await owner.request.get(group.feed)).json()
+    expect(feed.posts.map((post: { id: string }) => post.id)).toEqual([proxy.committed[0].id])
   } finally {
     await Promise.all([ownerContext.close(), guestContext.close(), proxy.close()])
   }

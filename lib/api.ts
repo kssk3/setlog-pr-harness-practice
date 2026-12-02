@@ -114,6 +114,10 @@ export async function handleRequest(request: Request, store: SetlogStore): Promi
     const group = store.group(sessionId, id)
     if (!group) return membershipRequired()
     if (!action && !post) return json({ group, posts: store.posts(id) })
+    if (request.method === 'GET' && action === 'posts' && postId === 'requests' && asset && uuid.test(asset)) {
+      const saved = store.postByRequest(sessionId, id, asset)
+      return saved ? json({ post: saved }) : notFound()
+    }
     if (action === 'posts' && post && !postId) {
       const input = await readPublication(request).catch(() => undefined)
       if (!input) return invalid('JPG·PNG·WebP 사진 한 장(8 MiB, 6,400만 픽셀 이하)과 140자 이내의 글을 확인해 주세요.')
