@@ -183,6 +183,31 @@ function PhotoViewer({ post, groupId, close }: { post: Post; groupId: string; cl
   </dialog>
 }
 
+function attemptKey(groupId: string) {
+  return 'setlog-c-publication:' + groupId
+}
+
+function readAttempt(groupId: string) {
+  try {
+    return sessionStorage.getItem(attemptKey(groupId)) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+function rememberAttempt(groupId: string, requestId: string | undefined) {
+  try {
+    if (requestId) sessionStorage.setItem(attemptKey(groupId), requestId)
+    else sessionStorage.removeItem(attemptKey(groupId))
+  } catch {
+    // If tab storage is disabled, the current composer can still retry in memory.
+  }
+}
+
+function isPost(post: Post | undefined): post is Post {
+  return typeof post?.id === 'string' && typeof post.caption === 'string' && typeof post.createdAt === 'string'
+}
+
 function Feed({ groupId }: { groupId: string }) {
   const resource = useResource<FeedData>('/api/groups/' + encodeURIComponent(groupId))
   const [newPosts, setNewPosts] = useState<Post[]>([])
@@ -190,6 +215,42 @@ function Feed({ groupId }: { groupId: string }) {
   const [viewing, setViewing] = useState<Post>()
   const [notification, setNotification] = useState('')
   const [manualLink, setManualLink] = useState('')
+
+  const [recoveryId, setRecoveryId] = useState<string>()
+  const [checking, setChecking] = useState(false)
+  const [recoveredPost, setRecoveredPost] = useState<Post>()
+
+  useEffect(() => {
+    setRecoveryId(readAttempt(groupId))
+  }, [groupId])
+
+  function closeRecovery() {
+    rememberAttempt(groupId, undefined)
+    setRecoveryId(undefined)
+  }
+
+  function showPublished(post: Post) {
+    setNewPosts(last => [post, ...last.filter(item => item.id !== post.id)])
+    setNotification('사진을 게시했어요.')
+  }
+
+  async function checkPublication() {
+    if (!recoveryId || checking) return
+    setChecking(true)
+    try {
+      const url = `/api/groups/${encodeURIComponent(groupId)}/publication-attempts/${encodeURIComponent(recoveryId)}`
+      const { post } = await exchange<{ post?: Post }>(url)
+      if (isPost(post)) {
+        closeRecovery()
+        showPublished(post)
+        setRecoveredPost(post)
+      }
+    } catch {
+      // A missing match or failed read leaves this attempt unconfirmed.
+    } finally {
+      setChecking(false)
+    }
+  }
 
   async function copyInvite(group: Group) {
     const link = inviteLink(group)
@@ -221,14 +282,26 @@ function Feed({ groupId }: { groupId: string }) {
     </div>
     {manualLink && <input aria-label="초대 링크" readOnly value={manualLink} onFocus={event => event.target.select()} />}
     {notification && <p className="notice" role="status">{notification}</p>}
+    {recoveredPost && <button className="secondary" onClick={() => setViewing(recoveredPost)}>게시한 사진 열기</button>}
+    {recoveryId && <section className="feedback" aria-label="이전 게시 결과">
+      <p role="status">{checking ? '게시 결과를 확인하는 중이에요.' : '게시 결과를 확인하지 못했어요.'}</p>
+      <p>이전 사진의 저장 여부를 확인할 수 있어요.</p>
+      <div className="composer-actions">
+        <button className="secondary" onClick={closeRecovery} disabled={checking}>확인 닫기</button>
+        <button className="primary" onClick={checkPublication} disabled={checking}>게시 결과 확인</button>
+      </div>
+    </section>}
     {writing ? <Composer groupId={group.id} onClose={() => setWriting(false)} onPublished={post => {
-      setNewPosts(last => [post, ...last.filter(item => item.id !== post.id)])
+      showPublished(post)
       setWriting(false)
-      setNotification('사진을 게시했어요.')
     }} /> : <>
       <div className="feed-actions">
         <h2>같이 남긴 사진</h2>
-        <button className="primary" onClick={() => { setNotification(''); setWriting(true) }}>사진 남기기</button>
+        <button className="primary" disabled={!!recoveryId} onClick={() => {
+          setNotification('')
+          setRecoveredPost(undefined)
+          setWriting(true)
+        }}>사진 남기기</button>
       </div>
       {records.length === 0 ? <div className="empty-feed">
         <span className="empty-frame" aria-hidden="true" />
@@ -284,6 +357,7 @@ function Composer({ groupId, onClose, onPublished }: { groupId: string; onClose:
     const wasPending = phase === 'pending'
     const current = attempt.current ?? { id: crypto.randomUUID(), file, caption }
     attempt.current = current
+    rememberAttempt(groupId, current.id)
     setProblem('')
     setPhase('sending')
 
@@ -297,8 +371,7 @@ function Composer({ groupId, onClose, onPublished }: { groupId: string; onClose:
       data.set('caption', current.caption)
       const response = await fetch(`/api/groups/${groupId}/posts`, { method: 'POST', body: data })
       const payload = await response.json() as Failure & { post?: Post }
-      if (response.ok && typeof payload.post?.id === 'string'
-        && typeof payload.post.caption === 'string' && typeof payload.post.createdAt === 'string') {
+      if (response.ok && isPost(payload.post)) {
         outcome = 'confirmed'
         saved = payload.post
       } else if (response.status === 503 && payload.code === 'write_failed') {
@@ -315,6 +388,7 @@ function Composer({ groupId, onClose, onPublished }: { groupId: string; onClose:
     }
 
     const result = publicationResult(wasPending, outcome)
+    if (result !== 'pending') rememberAttempt(groupId, undefined)
     if (result === 'posted' && saved) {
       onPublished(saved)
       return
