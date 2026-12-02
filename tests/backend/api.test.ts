@@ -104,6 +104,36 @@ test('matching retries share an id and conflicting payloads preserve the origina
   }
 })
 
+test('a read-only request lookup confirms only the publishing session’s saved attempt', async () => {
+  const f = await arrange()
+  try {
+    const syntheticPhoto = await sharp({
+      create: { width: 2, height: 2, channels: 3, background: '#693aab' },
+    }).jpeg().toBuffer()
+    const requestId = randomUUID()
+    const lookup = f.feed + '/posts/requests/' + requestId
+    assert.equal((await f.guest(lookup)).status, 403)
+    assert.equal((await f.guest(f.invite, {})).status, 200)
+    assert.equal((await f.guest(lookup)).status, 404)
+    const published = await f.guest(f.feed + '/posts', upload(requestId, syntheticPhoto))
+    assert.equal(published.status, 201)
+    const { post } = await published.json()
+
+    const result = await f.guest(lookup)
+    assert.equal(result.status, 200)
+    assert.deepEqual(await result.json(), { post })
+    assert.equal((await f.owner(lookup)).status, 404)
+    assert.equal((await f.guest(f.feed + '/posts/requests/' + randomUUID())).status, 404)
+    const other = await f.guest('/groups', { name: '다른 모임' })
+    assert.equal(other.status, 201)
+    const { group } = await other.json()
+    assert.equal((await f.guest(`/groups/${group.id}/posts/requests/${requestId}`)).status, 404)
+    assert.deepEqual((await (await f.owner(f.feed)).json()).posts, [post])
+  } finally {
+    f.clean()
+  }
+})
+
 // Contract: a filesystem write failure leaves the feed empty and permits a retry with
 // the same ID after the filesystem recovers. The failing system call is not prescribed.
 test('a real media write failure leaves no visible post and can be retried', async () => {
